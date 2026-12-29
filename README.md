@@ -1,8 +1,8 @@
 # bycoders-dast
 
-Padrão para executar testes dinâmicos de segurança (DAST) com o [OWASP ZAP](https://www.zaproxy.org/) no GitHub Actions.
+Workflow padrão para executar testes dinâmicos de segurança (DAST) com o [OWASP ZAP](https://www.zaproxy.org/) no GitHub Actions.
 
-> **Status:** o scan passivo está disponível. O scan ativo e o de API ainda serão adicionados.
+> Este repositório oferece o **scan passivo**, que é igual para qualquer tecnologia. Os scans ativo e de API dependem das rotas e dos cuidados de cada aplicação, por isso ficam no repositório de cada projeto.
 
 ## O que é o DAST
 
@@ -107,12 +107,33 @@ O agendamento e a execução manual só funcionam com o arquivo na branch padrã
 
 | Parâmetro | Obrigatório | Padrão | Descrição |
 |---|---|---|---|
-| `alvo` | Sim | | URL do ambiente de teste. Precisa ser acessível pela internet |
+| `alvo` | Sim | | URL do ambiente de teste. Precisa ser acessível pela internet, exceto com `script-ambiente` |
 | `host-permitido` | Sim | | Único host que pode ser testado. Se for diferente do host do alvo, nada é executado |
 | `rotas-excluidas` | Não | nenhuma | Rotas que não podem ser acessadas. Uma regex por linha, para a **URL completa** |
 | `arquivo-regras` | Não | nenhum | Caminho do arquivo de regras no projeto, como `.zap/rules.tsv` |
+| `script-ambiente` | Não | nenhum | Caminho do script do projeto que sobe um ambiente temporário. Veja abaixo |
 | `minutos-spider` | Não | `3` | Tempo máximo de navegação, de 1 a 20 minutos |
 | `nome-artefato` | Não | `zap-passivo` | Nome do artefato. Use nomes diferentes se chamar o workflow mais de uma vez |
+
+### Projeto sem ambiente de teste
+
+Se o projeto não tem um ambiente acessível pela internet, ele pode subir a aplicação dentro do próprio job. Informe em `script-ambiente` um script do seu repositório:
+
+```yaml
+    with:
+      alvo: http://localhost:8080
+      host-permitido: localhost
+      script-ambiente: .zap/setup-env.sh
+```
+
+O workflow baixa o projeto, executa o script com `bash` e só então roda o scan. Ele não conhece a tecnologia usada, então o script é responsável por:
+
+- instalar o que a aplicação precisa, como linguagem, ferramentas e dependências;
+- subir a aplicação em segundo plano, por exemplo com `docker compose up -d`;
+- terminar com erro se algo falhar, para o scan não rodar em uma aplicação quebrada;
+- usar credenciais fictícias e bloquear chamadas a serviços reais.
+
+O limite para o script é de 20 minutos. O alvo precisa ser `localhost` ou `127.0.0.1`.
 
 ### Resultado
 
@@ -120,7 +141,7 @@ O agendamento e a execução manual só funcionam com o arquivo na branch padrã
 - O relatório completo (HTML, JSON e Markdown) fica no artefato por até 90 dias, ou menos, se o repositório tiver um limite menor.
 - **Se o seu repositório for público, os relatórios também ficam acessíveis a outras pessoas.** Nesse caso, não use este workflow sem avaliar o risco.
 
-O job **não** falha por causa dos alertas, a não ser nas regras marcadas como `FAIL`. Ele falha também quando o alvo está fora do ar, redireciona para outro host ou quando o scan não termina.
+O job **não** falha por causa dos alertas, a não ser nas regras marcadas como `FAIL`. Ele falha também quando o ambiente temporário não sobe, o alvo está fora do ar, redireciona para outro host ou quando o scan não termina.
 
 ### Arquivo de regras
 

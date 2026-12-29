@@ -23,6 +23,11 @@ on:
         required: false
         type: string
         default: ""
+      script-ambiente:
+        description: Script do projeto que sobe um ambiente temporário no job, por exemplo .zap/setup-env.sh
+        required: false
+        type: string
+        default: ""
       minutos-spider:
         description: Tempo máximo de navegação, de 1 a 20 minutos
         required: false
@@ -41,7 +46,7 @@ jobs:
   zap-passivo:
     name: ZAP passivo
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       # ZAP 2.17.1. O digest garante que a imagem só muda por PR neste repositório.
       ZAP_IMAGE: ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
@@ -49,6 +54,7 @@ jobs:
       HOST_PERMITIDO: ${{ inputs.host-permitido }}
       ROTAS_EXCLUIDAS: ${{ inputs.rotas-excluidas }}
       ARQUIVO_REGRAS: ${{ inputs.arquivo-regras }}
+      SCRIPT_AMBIENTE: ${{ inputs.script-ambiente }}
       MINUTOS_SPIDER: ${{ inputs.minutos-spider }}
     steps:
       - name: Validar parâmetros
@@ -78,6 +84,11 @@ jobs:
               erro("O alvo não pode ter parâmetros (?) nem âncora (#).")
           if url.hostname != host.lower():
               erro("O host do alvo é diferente do host-permitido. Nada foi testado.")
+          local = url.hostname in ("localhost", "127.0.0.1")
+          if os.environ["SCRIPT_AMBIENTE"] and not local:
+              erro("Com script-ambiente, o alvo deve ser localhost ou 127.0.0.1.")
+          if local and not os.environ["SCRIPT_AMBIENTE"]:
+              erro("Para testar localhost, informe o script-ambiente que sobe a aplicação.")
           if not re.fullmatch(r"[1-9]|1[0-9]|20", os.environ["MINUTOS_SPIDER"]):
               erro("minutos-spider deve ser um número inteiro de 1 a 20.")
           for rota in filter(None, map(str.strip, os.environ["ROTAS_EXCLUIDAS"].splitlines())):
@@ -85,17 +96,34 @@ jobs:
                   re.compile(rota)
               except re.error as e:
                   erro(f"Regex inválida em rotas-excluidas: {e}")
-          regras = os.environ["ARQUIVO_REGRAS"]
-          if regras and (regras.startswith("/") or not re.fullmatch(r"[\w./-]+", regras) or ".." in regras.split("/")):
-              erro("arquivo-regras deve ser um caminho simples dentro do repositório.")
+          for nome, variavel in (("arquivo-regras", "ARQUIVO_REGRAS"), ("script-ambiente", "SCRIPT_AMBIENTE")):
+              caminho = os.environ[variavel]
+              if caminho and (caminho[0] in "/-" or not re.fullmatch(r"[\w./-]+", caminho) or ".." in caminho.split("/")):
+                  erro(f"{nome} deve ser um caminho simples dentro do repositório.")
 
       - name: Baixar o arquivo de regras do projeto
-        if: inputs.arquivo-regras != ''
+        if: inputs.arquivo-regras != '' && inputs.script-ambiente == ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: /${{ inputs.arquivo-regras }}
           sparse-checkout-cone-mode: false
+
+      - name: Baixar o projeto para subir o ambiente temporário
+        if: inputs.script-ambiente != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Subir o ambiente temporário
+        if: inputs.script-ambiente != ''
+        timeout-minutes: 20
+        run: |
+          if [ ! -f "$SCRIPT_AMBIENTE" ]; then
+            echo "::error::O script-ambiente não foi encontrado no repositório."
+            exit 1
+          fi
+          bash "$SCRIPT_AMBIENTE"
 
       - name: Conferir se o alvo está no ar
         run: |
@@ -172,10 +200,16 @@ jobs:
             opcoes+=(-c rules.tsv)
           fi
 
+          # O ambiente temporário só existe na rede do próprio runner.
+          rede=()
+          if [ -n "$SCRIPT_AMBIENTE" ]; then
+            rede=(--network host)
+          fi
+
           # -I: só regras marcadas como FAIL no arquivo de regras reprovam o job.
           # -silent: o ZAP não baixa atualizações, e o scan usa só o que está na imagem fixada.
           codigo=0
-          docker run --rm --cap-drop ALL --security-opt no-new-privileges \
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges "${rede[@]}" \
             -v "$pasta:/zap/wrk:rw" -e ROTAS_EXCLUIDAS -e MINUTOS_SPIDER \
             "$ZAP_IMAGE" zap-baseline.py -t "$ALVO" -I -m "$MINUTOS_SPIDER" -T 10 \
             -r relatorio.html -J relatorio.json -w relatorio.md \
