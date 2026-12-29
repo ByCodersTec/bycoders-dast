@@ -1,0 +1,249 @@
+# Scan passivo (baseline) com o OWASP ZAP, para ser chamado por outros repositórios.
+# Uso e parâmetros: README.md.
+name: DAST passivo (reutilizável)
+
+on:
+  workflow_call:
+    inputs:
+      alvo:
+        description: URL do ambiente de teste, por exemplo https://staging.example.com
+        required: true
+        type: string
+      host-permitido:
+        description: Único host que pode ser testado, por exemplo staging.example.com
+        required: true
+        type: string
+      rotas-excluidas:
+        description: Rotas que não podem ser acessadas. Uma regex por linha, para a URL completa
+        required: false
+        type: string
+        default: ""
+      arquivo-regras:
+        description: Arquivo de regras no repositório que chama, por exemplo .zap/rules.tsv
+        required: false
+        type: string
+        default: ""
+      minutos-spider:
+        description: Tempo máximo de navegação, de 1 a 20 minutos
+        required: false
+        type: number
+        default: 3
+      nome-artefato:
+        description: Nome do artefato com o relatório
+        required: false
+        type: string
+        default: zap-passivo
+
+permissions:
+  contents: read
+
+jobs:
+  zap-passivo:
+    name: ZAP passivo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # ZAP 2.17.1. O digest garante que a imagem só muda por PR neste repositório.
+      ZAP_IMAGE: ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
+      ALVO: ${{ inputs.alvo }}
+      HOST_PERMITIDO: ${{ inputs.host-permitido }}
+      ROTAS_EXCLUIDAS: ${{ inputs.rotas-excluidas }}
+      ARQUIVO_REGRAS: ${{ inputs.arquivo-regras }}
+      MINUTOS_SPIDER: ${{ inputs.minutos-spider }}
+    steps:
+      - name: Validar parâmetros
+        shell: python3 -I {0}
+        run: |
+          import os, re, sys
+          from urllib.parse import urlsplit
+
+          def erro(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          alvo = os.environ["ALVO"]
+          host = os.environ["HOST_PERMITIDO"]
+          if re.search(r"[\s\x00-\x1f\\]", alvo):
+              erro("O alvo tem espaço ou caractere inválido.")
+          try:
+              url = urlsplit(alvo)
+              url.port
+          except ValueError:
+              erro("O alvo não é uma URL válida.")
+          if url.scheme not in ("http", "https") or not url.hostname:
+              erro("O alvo deve começar com http:// ou https://.")
+          if "@" in url.netloc:
+              erro("O alvo não pode ter usuário ou senha.")
+          if url.query or url.fragment:
+              erro("O alvo não pode ter parâmetros (?) nem âncora (#).")
+          if url.hostname != host.lower():
+              erro("O host do alvo é diferente do host-permitido. Nada foi testado.")
+          if not re.fullmatch(r"[1-9]|1[0-9]|20", os.environ["MINUTOS_SPIDER"]):
+              erro("minutos-spider deve ser um número inteiro de 1 a 20.")
+          for rota in filter(None, map(str.strip, os.environ["ROTAS_EXCLUIDAS"].splitlines())):
+              try:
+                  re.compile(rota)
+              except re.error as e:
+                  erro(f"Regex inválida em rotas-excluidas: {e}")
+          regras = os.environ["ARQUIVO_REGRAS"]
+          if regras and (regras.startswith("/") or not re.fullmatch(r"[\w./-]+", regras) or ".." in regras.split("/")):
+              erro("arquivo-regras deve ser um caminho simples dentro do repositório.")
+
+      - name: Baixar o arquivo de regras do projeto
+        if: inputs.arquivo-regras != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: /${{ inputs.arquivo-regras }}
+          sparse-checkout-cone-mode: false
+
+      - name: Conferir se o alvo está no ar
+        run: |
+          for tentativa in $(seq 1 10); do
+            resposta=$(curl -sS -o /dev/null --max-time 20 -w '%{http_code} %{redirect_url}' "$ALVO") || resposta="000 "
+            codigo=${resposta%% *}
+            destino=${resposta#* }
+            if [ "$codigo" != "000" ] && [ "$codigo" -lt 500 ]; then
+              if [ -n "$destino" ]; then
+                host=$(python3 -I -c 'import sys; from urllib.parse import urlsplit; print(urlsplit(sys.argv[1]).hostname or "")' "$destino")
+                if [ "$host" != "${HOST_PERMITIDO,,}" ]; then
+                  echo "::error::O alvo redireciona para outro host. Nada foi testado."
+                  exit 1
+                fi
+              fi
+              echo "Alvo no ar (HTTP $codigo)."
+              exit 0
+            fi
+            echo "Tentativa $tentativa: HTTP $codigo"
+            sleep "${ESPERA:-15}"
+          done
+          echo "::error::O alvo não respondeu. Nada foi testado."
+          exit 1
+
+      - name: Executar o scan passivo
+        id: scan
+        run: |
+          pasta="$RUNNER_TEMP/zap"
+          mkdir -p "$pasta"
+          chmod 777 "$pasta" # o ZAP roda com outro usuário dentro do container
+
+          cat > "$pasta/hook.py" <<'PY'
+          import json, os, time
+
+          estado = {"rotas_excluidas": 0, "spider_no_limite": False, "analise_incompleta": False}
+          inicio = 0.0
+
+          def ok(resposta):
+              if resposta != "OK":
+                  raise RuntimeError(f"O ZAP recusou uma configuração: {resposta}")
+
+          def zap_started(zap, target):
+              # Os formulários não são enviados, porque isso poderia gravar dados.
+              ok(zap.spider.set_option_process_form(False))
+              ok(zap.spider.set_option_post_form(False))
+              for rota in filter(None, map(str.strip, os.environ["ROTAS_EXCLUIDAS"].splitlines())):
+                  ok(zap.core.exclude_from_proxy(rota))
+                  ok(zap.spider.exclude_from_scan(rota))
+                  estado["rotas_excluidas"] += 1
+
+          def zap_spider(zap, target):
+              global inicio
+              inicio = time.time()
+
+          def zap_spider_wrap(retorno):
+              limite = int(os.environ["MINUTOS_SPIDER"]) * 60
+              estado["spider_no_limite"] = time.time() - inicio >= limite
+
+          def zap_pre_shutdown(zap):
+              estado["analise_incompleta"] = int(zap.pscan.records_to_scan) > 0
+              estado["urls"] = len(zap.core.urls())
+              with open("/zap/wrk/estado.json", "w") as f:
+                  json.dump(estado, f)
+          PY
+
+          opcoes=()
+          if [ -n "$ARQUIVO_REGRAS" ]; then
+            if [ ! -f "$ARQUIVO_REGRAS" ] || [ -L "$ARQUIVO_REGRAS" ]; then
+              echo "::error::O arquivo de regras não foi encontrado no repositório."
+              exit 1
+            fi
+            cp "$ARQUIVO_REGRAS" "$pasta/rules.tsv"
+            chmod 644 "$pasta/rules.tsv"
+            opcoes+=(-c rules.tsv)
+          fi
+
+          # -I: só regras marcadas como FAIL no arquivo de regras reprovam o job.
+          # -silent: o ZAP não baixa atualizações, e o scan usa só o que está na imagem fixada.
+          codigo=0
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges \
+            -v "$pasta:/zap/wrk:rw" -e ROTAS_EXCLUIDAS -e MINUTOS_SPIDER \
+            "$ZAP_IMAGE" zap-baseline.py -t "$ALVO" -I -m "$MINUTOS_SPIDER" -T 10 \
+            -r relatorio.html -J relatorio.json -w relatorio.md \
+            --hook=/zap/wrk/hook.py -z "-silent" "${opcoes[@]}" || codigo=$?
+
+          if [ "$codigo" -eq 1 ]; then
+            echo "::error::Há alertas em regras marcadas como FAIL. Veja o relatório."
+          elif [ "$codigo" -ne 0 ]; then
+            echo "::error::O ZAP não concluiu o scan (código $codigo). O resultado não vale como evidência."
+          fi
+          # Sem páginas, o ZAP pode terminar com sucesso e sem relatório.
+          for arquivo in estado.json relatorio.html relatorio.json; do
+            if [ ! -s "$pasta/$arquivo" ]; then
+              echo "::error::O scan terminou sem gerar $arquivo. O resultado não vale como evidência."
+              exit 1
+            fi
+          done
+          exit "$codigo"
+
+      - name: Publicar o resumo
+        if: ${{ !cancelled() && steps.scan.outcome != 'skipped' }}
+        shell: python3 -I {0}
+        run: |
+          import json, os, pathlib, sys
+
+          pasta = pathlib.Path(os.environ["RUNNER_TEMP"], "zap")
+          try:
+              estado = json.loads((pasta / "estado.json").read_text())
+              relatorio = json.loads((pasta / "relatorio.json").read_text())
+          except (OSError, ValueError):
+              print("Sem relatório para resumir.")
+              sys.exit(0)
+
+          riscos = {"3": "High", "2": "Medium", "1": "Low", "0": "Informational"}
+          alertas = {}
+          for site in relatorio.get("site", []):
+              for a in site.get("alerts", []):
+                  chave = (a["riskcode"], a["pluginid"], a["name"])
+                  alertas[chave] = alertas.get(chave, 0) + int(a["count"])
+          total = {r: sum(1 for c in alertas if c[0] == r) for r in riscos}
+
+          linhas = ["## DAST: scan passivo", "", f"Páginas e recursos visitados: **{estado['urls']}**", ""]
+          linhas += ["| " + " | ".join(riscos.values()) + " |", "|---|---|---|---|"]
+          linhas += ["| " + " | ".join(str(total[r]) for r in riscos) + " |", ""]
+          avisos = []
+          if estado["spider_no_limite"]:
+              avisos.append("A navegação parou no limite de tempo. Podem faltar páginas: aumente minutos-spider.")
+          if estado["analise_incompleta"]:
+              avisos.append("A análise passiva não terminou. O relatório está incompleto.")
+          for aviso in avisos:
+              print(f"::warning::{aviso}")
+              linhas += [f"> **Atenção:** {aviso}", ""]
+          if alertas:
+              linhas += ["| ID | Alerta | Risco | Ocorrências |", "|---|---|---|---|"]
+              for (risco, regra, nome), n in sorted(alertas.items(), key=lambda i: (-int(i[0][0]), i[0][1])):
+                  linhas.append(f"| {regra} | {nome.replace('|', '/')} | {riscos.get(risco, risco)} | {n} |")
+              linhas.append("")
+          linhas.append("Os números incluem as regras marcadas como IGNORE. O relatório completo está no artefato.")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("\n".join(linhas) + "\n")
+
+      - name: Guardar o relatório
+        if: ${{ !cancelled() && steps.scan.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.nome-artefato }}
+          path: |
+            ${{ runner.temp }}/zap/relatorio.*
+            ${{ runner.temp }}/zap/estado.json
+          if-no-files-found: warn
+          retention-days: 90

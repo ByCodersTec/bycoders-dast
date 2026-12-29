@@ -2,7 +2,7 @@
 
 Padrão para executar testes dinâmicos de segurança (DAST) com o [OWASP ZAP](https://www.zaproxy.org/) no GitHub Actions.
 
-> **Status:** em construção. Por enquanto, este repositório tem apenas a documentação. O workflow reutilizável ainda será adicionado.
+> **Status:** o scan passivo está disponível. O scan ativo e o de API ainda serão adicionados.
 
 ## O que é o DAST
 
@@ -74,6 +74,70 @@ docker run --rm -t ghcr.io/zaproxy/zaproxy:stable \
 ```
 
 O resultado aparece no terminal.
+
+## Como usar no seu projeto
+
+Crie o arquivo `.github/workflows/dast.yml` no repositório do projeto:
+
+```yaml
+name: DAST
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # segunda-feira, 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  passivo:
+    uses: ByCodersTec/bycoders-dast/.github/workflows/zap-passivo.yml@<SHA do commit>
+    with:
+      alvo: https://staging.example.com
+      host-permitido: staging.example.com
+      rotas-excluidas: |
+        ^https://staging\.example\.com/pagamento.*$
+        ^https://staging\.example\.com/sair.*$
+```
+
+Troque `<SHA do commit>` pelo SHA completo de um commit da `main` deste repositório. Não use `main` nem uma tag: com o SHA, o código só muda quando o projeto decidir atualizar.
+
+O agendamento e a execução manual só funcionam com o arquivo na branch padrão do projeto. A organização do projeto também precisa permitir workflows reutilizáveis públicos.
+
+| Parâmetro | Obrigatório | Padrão | Descrição |
+|---|---|---|---|
+| `alvo` | Sim | | URL do ambiente de teste. Precisa ser acessível pela internet |
+| `host-permitido` | Sim | | Único host que pode ser testado. Se for diferente do host do alvo, nada é executado |
+| `rotas-excluidas` | Não | nenhuma | Rotas que não podem ser acessadas. Uma regex por linha, para a **URL completa** |
+| `arquivo-regras` | Não | nenhum | Caminho do arquivo de regras no projeto, como `.zap/rules.tsv` |
+| `minutos-spider` | Não | `3` | Tempo máximo de navegação, de 1 a 20 minutos |
+| `nome-artefato` | Não | `zap-passivo` | Nome do artefato. Use nomes diferentes se chamar o workflow mais de uma vez |
+
+### Resultado
+
+- O resumo dos alertas aparece na página da execução, em **Actions**.
+- O relatório completo (HTML, JSON e Markdown) fica no artefato por até 90 dias, ou menos, se o repositório tiver um limite menor.
+- **Se o seu repositório for público, os relatórios também ficam acessíveis a outras pessoas.** Nesse caso, não use este workflow sem avaliar o risco.
+
+O job **não** falha por causa dos alertas, a não ser nas regras marcadas como `FAIL`. Ele falha também quando o alvo está fora do ar, redireciona para outro host ou quando o scan não termina.
+
+### Arquivo de regras
+
+Uma regra por linha, com três colunas separadas por **TAB**: ID, ação (`IGNORE`, `INFO`, `WARN` ou `FAIL`) e justificativa.
+
+```
+10038	FAIL	(CSP é obrigatória neste projeto)
+10036	IGNORE	(cabeçalho definido pela hospedagem)
+```
+
+`IGNORE` tira a regra da contagem do ZAP, mas o alerta continua no relatório e no resumo.
+
+### Comportamento do scan
+
+- Navega sem login e não envia formulários.
+- Usa a imagem do ZAP fixada por digest, sem baixar atualizações. Regras novas chegam quando a imagem é atualizada neste repositório.
+- Não executa JavaScript para navegar. Em aplicações SPA, pode encontrar poucas páginas: confira a quantidade no resumo.
 
 ## Cuidados
 
